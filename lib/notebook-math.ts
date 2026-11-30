@@ -93,20 +93,101 @@ export function toLatex(input: string) {
   let output = "";
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === "−") {
-      output += "-";
-      continue;
-    }
-    if (c === "√" && text[i + 1] === "(") {
-      const end = groupEnd(text, i + 1, "(", ")");
+    // Leave literal text in explicit LaTeX commands alone.
+    if (
+      text.startsWith("\\text{", i) ||
+      text.startsWith("\\operatorname{", i)
+    ) {
+      const end = groupEnd(text, text.indexOf("{", i), "{", "}");
       if (end > 0) {
-        output += "\\sqrt{" + toLatex(text.slice(i + 2, end - 1)) + "}";
+        output += text.slice(i, end);
         i = end - 1;
         continue;
       }
     }
-    if (c === "√" && /[A-Za-z0-9]/.test(text[i + 1] || " ")) {
-      output += "\\sqrt{" + text[++i] + "}";
+    const op = /^(?:<=>|<->|->|<-|=>|<=|>=|!=|\+\/-)/.exec(
+      text.slice(i, i + 3),
+    )?.[0];
+    if (op) {
+      const operators: Record<string, string> = {
+        "<=>": "Leftrightarrow",
+        "<->": "leftrightarrow",
+        "->": "to",
+        "<-": "leftarrow",
+        "=>": "Rightarrow",
+        "<=": "leq",
+        ">=": "geq",
+        "!=": "neq",
+        "+/-": "pm",
+      };
+      output +=
+        "\\" +
+        operators[op] +
+        (/[A-Za-z]/.test(text[i + op.length] || " ") ? " " : "");
+      i += op.length - 1;
+      continue;
+    }
+    if (c === "−") {
+      output += "-";
+      continue;
+    }
+    const plainName =
+      i === 0 || !/[A-Za-z\\]/.test(text[i - 1])
+        ? /^(sqrt|frac|sin|cos|tan|log|ln|exp)\(/.exec(
+            text.slice(i, i + 7),
+          )?.[1]
+        : "";
+    if (plainName) {
+      const start = i + plainName.length,
+        end = groupEnd(text, start, "(", ")");
+      if (end > 0) {
+        const arg = text.slice(start + 1, end - 1);
+        if (plainName === "sqrt") output += "\\sqrt{" + toLatex(arg) + "}";
+        else if (plainName === "frac") {
+          let depth = 0,
+            comma = -1;
+          for (let n = 0; n < arg.length; n++) {
+            if ("({[".includes(arg[n])) depth++;
+            else if (")}]".includes(arg[n])) depth--;
+            else if (arg[n] === "," && !depth) {
+              comma = n;
+              break;
+            }
+          }
+          if (comma < 1 || comma >= arg.length - 1) {
+            output += c;
+            continue;
+          }
+          output +=
+            "\\frac{" +
+            toLatex(arg.slice(0, comma)) +
+            "}{" +
+            toLatex(arg.slice(comma + 1)) +
+            "}";
+        } else output += "\\" + plainName + "(" + toLatex(arg) + ")";
+        i = end - 1;
+        continue;
+      }
+    }
+    if (c === "√") {
+      const next = text[i + 1] ?? "";
+      if (next === "(") {
+        const end = groupEnd(text, i + 1, "(", ")");
+        if (end > 0) {
+          output += "\\sqrt{" + toLatex(text.slice(i + 2, end - 1)) + "}";
+          i = end - 1;
+          continue;
+        }
+      }
+      if (next === "{") {
+        output += "\\sqrt";
+        continue;
+      }
+      const atom =
+        /^\d+(?:\.\d+)?/.exec(text.slice(i + 1))?.[0] ||
+        (/^[A-Za-z]$/.test(next) || mathGlyph(next) ? next : "");
+      output += "\\sqrt{" + (atom ? toLatex(atom) : "") + "}";
+      i += atom.length;
       continue;
     }
     if (mathGlyph(c)) {
@@ -219,6 +300,7 @@ function looksLikeEquation(line: string) {
     return false;
   if (
     !/[=^_\\]/.test(line) &&
+    !/\b(?:sqrt|frac|sin|cos|tan|log|exp|ln)\(|->|<-|!=/.test(line) &&
     ![...line].some((c) => mathGlyph(c) || Object.hasOwn(scripts, c))
   )
     return false;
@@ -235,7 +317,18 @@ function looksLikeEquation(line: string) {
     return false;
   return !(stripped.match(/[a-zA-Z]{3,}/g) || []).some(
     (w) =>
-      !["sin", "cos", "tan", "log", "lim", "max", "min", "exp"].includes(w),
+      ![
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "lim",
+        "max",
+        "min",
+        "exp",
+        "sqrt",
+        "frac",
+      ].includes(w),
   );
 }
 export function notebookRuns(text: string): NoteRun[] {

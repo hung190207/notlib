@@ -22,6 +22,7 @@ import {
   List,
   Minus,
   Plus,
+  FilePlus2,
   ChevronLeft,
   ChevronRight,
   GripVertical,
@@ -71,8 +72,19 @@ export default function Reader({
     [goto, setGoto] = useState(String(page + 1)),
     [issue, setIssue] = useState(""),
     [leaving, setLeaving] = useState(false);
+  const [selectedSheets, setSelectedSheets] = useState<Record<number, string>>(
+    {},
+  );
   const store = useMemo(() => new NoteStore(book?.id || null), [book?.id]),
-    key = page + "/" + kind,
+    rootKey = page + "/" + kind,
+    root = store.get(rootKey),
+    papers = root.body.sheets ?? [],
+    selectedSheet =
+      kind === "notebook" && papers.includes(selectedSheets[page])
+        ? selectedSheets[page]
+        : "",
+    paperIndex = selectedSheet ? papers.indexOf(selectedSheet) + 1 : 0,
+    key = selectedSheet ? rootKey + "-" + selectedSheet : rootKey,
     n = store.get(key);
   const [, notify] = useReducer((v) => v + 1, 0),
     spread = useRef<HTMLDivElement>(null),
@@ -109,8 +121,9 @@ export default function Reader({
   }
   useEffect(() => store.subscribe(notify), [store]);
   useEffect(() => {
-    void store.load(key);
-  }, [store, key]);
+    void store.load(rootKey);
+    if (key !== rootKey) void store.load(key);
+  }, [store, rootKey, key]);
   useEffect(() => {
     scroller.current?.scrollTo(0, 0);
     setGoto(String(page + 1));
@@ -139,6 +152,9 @@ export default function Reader({
       document.removeEventListener("visibilitychange", hide);
     };
   }, [store]);
+  function selectPaper(id: string) {
+    setSelectedSheets((previous) => ({ ...previous, [page]: id }));
+  }
   function go(n: number) {
     if (Number.isFinite(n))
       setPage(Math.max(0, Math.min(doc.count - 1, Math.floor(n))));
@@ -422,10 +438,14 @@ export default function Reader({
                       <Feather />
                       {t("Phiên đọc thử")}
                     </>
-                  ) : n.sending || n.saved !== n.version ? (
+                  ) : n.sending ||
+                    n.saved !== n.version ||
+                    root.saved !== root.version ? (
                     <>
                       <CloudUpload />
-                      {n.issue || n.conflict ? t("Chưa lưu") : t("Đang lưu…")}
+                      {n.issue || n.conflict || root.issue || root.conflict
+                        ? t("Chưa lưu")
+                        : t("Đang lưu…")}
                     </>
                   ) : n.ready ? (
                     <>
@@ -435,36 +455,79 @@ export default function Reader({
                   ) : null}
                 </span>
               </div>
-              {(n.issue || n.conflict) && (
-                <div className="note-error" role="alert">
-                  {t(n.issue) || t("Ghi chú có phiên bản mới.")}{" "}
-                  {n.conflict ? (
-                    <div>
-                      <button
-                        className="text-link"
-                        onClick={() => store.resolve(key, true)}
-                      >
-                        {t("Giữ bản đang viết")}
-                      </button>
-                      <button
-                        className="text-link"
-                        onClick={() => store.resolve(key, false)}
-                      >
-                        {t("Dùng bản đã lưu")}
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      className="text-link"
-                      onClick={() =>
-                        n.ready ? void store.flush(key) : void store.load(key)
-                      }
-                    >
-                      {t("Thử lại")}
-                    </button>
-                  )}
-                </div>
+              {kind === "notebook" && root.ready && (
+                <nav
+                  className="paper-nav"
+                  aria-label={t("Trang sổ tay", "Notebook pages")}
+                >
+                  <button
+                    className="mini"
+                    disabled={paperIndex === 0}
+                    aria-label={t("Trang sổ trước", "Previous notebook page")}
+                    onClick={() => selectPaper(papers[paperIndex - 2] ?? "")}
+                  >
+                    <ChevronLeft />
+                  </button>
+                  <span aria-live="polite">
+                    {t("Trang sổ", "Paper")} {paperIndex + 1} /{" "}
+                    {papers.length + 1}
+                  </span>
+                  <button
+                    className="mini"
+                    disabled={paperIndex >= papers.length}
+                    aria-label={t("Trang sổ sau", "Next notebook page")}
+                    onClick={() => selectPaper(papers[paperIndex])}
+                  >
+                    <ChevronRight />
+                  </button>
+                  <button
+                    className="add-paper"
+                    disabled={!!root.conflict}
+                    onClick={() => {
+                      const id = store.addSheet(rootKey);
+                      if (id) selectPaper(id);
+                    }}
+                  >
+                    <FilePlus2 />
+                    {t("Thêm trang", "New page")}
+                  </button>
+                </nav>
               )}
+              {[...new Set([rootKey, key])].map((noteKey) => {
+                const n = store.get(noteKey);
+                return n.issue || n.conflict ? (
+                  <div key={noteKey} className="note-error" role="alert">
+                    {t(n.issue) || t("Ghi chú có phiên bản mới.")}{" "}
+                    {n.conflict ? (
+                      <div>
+                        <button
+                          className="text-link"
+                          onClick={() => store.resolve(noteKey, true)}
+                        >
+                          {t("Giữ bản đang viết")}
+                        </button>
+                        <button
+                          className="text-link"
+                          onClick={() => store.resolve(noteKey, false)}
+                        >
+                          {t("Dùng bản đã lưu")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        className="text-link"
+                        onClick={() =>
+                          n.ready
+                            ? void store.flush(noteKey)
+                            : void store.load(noteKey)
+                        }
+                      >
+                        {t("Thử lại")}
+                      </button>
+                    )}
+                  </div>
+                ) : null;
+              })}
               {n.ready ? (
                 <Sketch
                   key={key}

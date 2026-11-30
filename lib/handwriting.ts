@@ -34,7 +34,7 @@ async function localEngine() {
     engine = (async () => {
       await script("/vendor/ocr/tesseract.min.js");
       const base = new URL("/vendor/ocr/", location.href).href;
-      const w = await window.Tesseract!.createWorker(["vie", "eng"], 1, {
+      const w = await window.Tesseract!.createWorker(["eng", "vie"], 1, {
         workerPath: base + "worker.min.js",
         workerBlobURL: false,
         corePath: base + "tesseract-core-lstm.js",
@@ -54,8 +54,8 @@ async function localEngine() {
   return engine;
 }
 export function bounds(strokes: Ink[]) {
-  let left = 1000,
-    top = 1000,
+  let left = Infinity,
+    top = Infinity,
     right = 0,
     bottom = 0;
   for (const s of strokes)
@@ -104,8 +104,10 @@ export async function recognize(
   h: number,
   language: string,
 ) {
-  const exact = await native(strokes, w, h, language);
-  if (exact) return { text: exact, confident: true };
+  const exact =
+    (await native(strokes, w, h, language)) ||
+    (language === "vi" ? await native(strokes, w, h, "en") : "");
+  if (exact) return { text: exact, confident: exact.length > 1 };
   const b = bounds(strokes),
     width = Math.max(2, ((b.right - b.left) * w) / 1000),
     height = Math.max(2, ((b.bottom - b.top) * h) / 1000),
@@ -137,12 +139,23 @@ export async function recognize(
   }
   const job = queue.then(async () => {
     const worker = await localEngine();
-    const mode = width / height < 1.18 && strokes.length <= 4 ? "10" : "7";
+    const mode =
+      width / height < 1.12 && strokes.length <= 4
+        ? "10"
+        : width / height > 6.5
+          ? "7"
+          : "8";
     if (pageSeg !== mode) {
       await worker.setParameters({ tessedit_pageseg_mode: mode });
       pageSeg = mode;
     }
-    return worker.recognize(canvas);
+    const first = await worker.recognize(canvas);
+    if (mode === "10" || first.data.confidence >= 82) return first;
+    const alternate = mode === "7" ? "13" : "7";
+    await worker.setParameters({ tessedit_pageseg_mode: alternate });
+    pageSeg = alternate;
+    const second = await worker.recognize(canvas);
+    return first.data.confidence >= second.data.confidence ? first : second;
   });
   queue = job.catch(() => {});
   const result = await job,

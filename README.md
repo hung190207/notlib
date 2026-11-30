@@ -41,3 +41,11 @@ Choose **Tiếng Việt** or **English** from the header. The preference is reme
 The original three-chapter sample “Giữa những tán rừng” is available on the cover. Preview notes stay in memory. Importing the sample in an account makes its notes persistent.
 
 Fonts, KaTeX, PDF.js, JSZip and the Tesseract runtime are bundled locally. Third-party notices are included under `public/licenses` and in the asset directories.
+
+### Paper and pen shortcuts
+
+Each book page starts with one notebook sheet. **New page** adds a separate sheet beside the same reading page. The whiteboard extends downward as you scroll. Large boards save in pieces so adding more ink can reuse previously saved strokes.
+
+In pen mode, select **Eraser** or right-click the writing surface to switch to the eraser. Press **E** to switch between pen and eraser. Drag across a stroke or a converted label to erase it. **Ctrl+Z** (or **Cmd+Z**) undoes the most recent stroke or eraser gesture. **Ctrl+Shift+Z** redoes it. These shortcuts leave normal text editing available inside fields.
+
+Recognition combines local handwriting classification, line OCR and spatial math layout. Fractions, roots, limits, subscripts and superscripts use relative stroke positions. Editable candidates and original ink remain available. Classifier weights are derived from Martin Thoma's HWRT handwritten symbol dataset. See [model credits and license](public/licenses/ink-model.txt).

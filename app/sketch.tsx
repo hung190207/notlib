@@ -10,9 +10,11 @@ import {
 } from "react";
 import { LoaderCircle } from "lucide-react";
 import type { Ink, Label, NoteKind, NoteBody, Point } from "@/lib/types";
+import { eraserHits, type Position, type Edges } from "@/lib/eraser";
 import { bounds, recognize } from "@/lib/handwriting";
-import { penAscii, penEquation, penSymbol } from "@/lib/math-ink";
-import { mathGlyph, toLatex } from "@/lib/notebook-math";
+import { penEquation, type OcrResult } from "@/lib/math-ink";
+import { readText, readGlyph } from "@/lib/text-ink";
+import { toLatex } from "@/lib/notebook-math";
 import {
   appendSample,
   defaultPen,
@@ -32,9 +34,23 @@ import PenTools from "./pen-tools";
 
 type Draft = Pick<
   Label,
-  "x" | "y" | "color" | "text" | "format" | "sources" | "sheetRatio"
+  | "x"
+  | "y"
+  | "color"
+  | "text"
+  | "format"
+  | "sources"
+  | "sheetRatio"
+  | "fontScale"
+  | "offsetY"
 > & { id?: string; inline?: Selection };
-type Batch = { id: string; tool: PenTool; color: string };
+type Batch = {
+  id: string;
+  tool: PenTool;
+  color: string;
+  run: number;
+  label?: string;
+};
 type Contact = {
   pointer: number;
   pointerType: string;
@@ -97,6 +113,19 @@ export default function Sketch({
   const [active, setActive] = useState<Ink | null>(null);
   const [busy, setBusy] = useState(0);
   const [size, setSize] = useState({ w: 1, h: 1 });
+  const scroller = useRef<HTMLDivElement>(null);
+  const [visibleHeight, setVisibleHeight] = useState(540);
+  const [boardRoom, setBoardRoom] = useState(0);
+  const [erasingIds, setErasingIds] = useState<Set<string> | null>(null);
+  const erasing = useRef<{
+    pointer: number;
+    last: Position;
+    removed: Set<string>;
+    labels: Map<string, Edges>;
+  } | null>(null);
+  const recentlyRead = useRef<{ group: Batch; at: number } | null>(null);
+  const pan = useRef<{ y: number; scroll: number } | null>(null);
+  const previousTool = useRef<PenTool>("auto");
   const sheet = useRef<HTMLDivElement>(null),
     current = useRef(body),
     batch = useRef<Batch | null>(null),
@@ -120,6 +149,30 @@ export default function Sketch({
   const extent = useMemo(() => inkPageExtent(body.marks), [body.marks]);
   const hidden = useMemo(() => hiddenInk(body), [body]);
   current.current = body;
+  const legacyHeight = kind === "board" ? Math.max(540, visibleHeight) : size.h;
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight) setVisibleHeight(el.clientHeight);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  function growBoard() {
+    const el = scroller.current;
+    if (
+      kind === "board" &&
+      el &&
+      el.scrollHeight - el.clientHeight - el.scrollTop <
+        Math.max(180, el.clientHeight * 0.65)
+    )
+      setBoardRoom(
+        Math.ceil(el.scrollHeight + Math.max(640, el.clientHeight * 1.5)),
+      );
+  }
   function clearTimer() {
     if (timer.current !== null) {
       clearTimeout(timer.current);
@@ -166,6 +219,7 @@ export default function Sketch({
   }
   function cancelRecognition() {
     generation.current++;
+    recentlyRead.current = null;
     clearTimer();
     batch.current = null;
     setSuggestion(null);
@@ -174,16 +228,34 @@ export default function Sketch({
   function history(back: boolean) {
     const from = back ? undo.current : redo.current,
       to = back ? redo.current : undo.current;
-    const next = from.pop();
+    let next = from.pop();
+    if (!next && back && pen) {
+      // A stroke is still undoable when a saved sheet has just been reopened.
+      const b = current.current;
+      const last = b.marks.findLast(
+        (m) => m.type === "ink" || !m.sources?.length,
+      );
+      if (last)
+        next = {
+          ...b,
+          marks: b.marks.filter(
+            (m) =>
+              m.id !== last.id &&
+              !(m.type === "label" && m.sources?.includes(last.id)),
+          ),
+        };
+    }
     if (!next) return;
     cancelRecognition();
     typedAt.current = 0;
     to.push(current.current);
+    if (current.current.sheets)
+      next = { ...next, sheets: current.current.sheets };
     current.current = next;
     edit(next);
   }
   function change(value: Partial<PenSettings>) {
-    if (contact.current) return;
+    if (contact.current || erasing.current) return;
     if (value.mode || value.tool || value.color) {
       cancelRecognition();
     }
@@ -194,7 +266,90 @@ export default function Sketch({
       localStorage.setItem("notlib.pen", JSON.stringify(next));
     } catch {}
   }
-  function applyLabel(d: Draft) {
+  function toggleEraser() {
+    if (tool !== "eraser") previousTool.current = tool;
+    change({
+      mode: "pen",
+      tool: tool === "eraser" && pen ? previousTool.current : "eraser",
+    });
+  }
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.altKey ||
+        document.querySelector("dialog[open]") ||
+        el?.closest("input,textarea,select,[contenteditable=true]") ||
+        !sheet.current?.getClientRects().length ||
+        contact.current ||
+        erasing.current
+      )
+        return;
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === "z") {
+        e.preventDefault();
+        history(!e.shiftKey);
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        key === "e" &&
+        !e.repeat
+      ) {
+        e.preventDefault();
+        toggleEraser();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+  function eraseAt(
+    e: Pick<PointerEvent, "clientX" | "clientY">,
+    rect: DOMRect,
+  ) {
+    const drag = erasing.current;
+    if (!drag) return;
+    const point = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    const before = drag.removed.size;
+    eraserHits(
+      current.current.marks,
+      drag.last,
+      point,
+      rect.width,
+      legacyHeight,
+      drag.labels,
+      hidden,
+      drag.removed,
+    );
+    drag.last = point;
+    if (drag.removed.size !== before) setErasingIds(new Set(drag.removed));
+  }
+  function beginErasing(e: ReactPointer<SVGSVGElement>, rect: DOMRect) {
+    cancelRecognition();
+    const labels = new Map<string, Edges>();
+    for (const el of sheet.current!.querySelectorAll<HTMLElement>(
+      "[data-label-id]",
+    )) {
+      const b = el.getBoundingClientRect();
+      labels.set(el.dataset.labelId!, {
+        left: b.left - rect.left,
+        top: b.top - rect.top,
+        right: b.right - rect.left,
+        bottom: b.bottom - rect.top,
+      });
+    }
+    erasing.current = {
+      pointer: e.pointerId,
+      last: { x: e.clientX - rect.left, y: e.clientY - rect.top },
+      removed: new Set(),
+      labels,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    eraseAt(e.nativeEvent, rect);
+  }
+  function applyLabel(d: Draft, automatic = false) {
     const b = current.current,
       text = (d.format === "math" ? toLatex(d.text) : d.text.trim()).slice(
         0,
@@ -230,16 +385,28 @@ export default function Sketch({
       color: d.color,
       text,
       ...(d.format ? { format: d.format } : {}),
+      ...(d.fontScale ? { fontScale: d.fontScale } : {}),
+      ...(d.offsetY ? { offsetY: d.offsetY } : {}),
       ...(d.sheetRatio ? { sheetRatio: d.sheetRatio } : {}),
       ...(d.sources ? { sources: d.sources } : {}),
     };
     const existing = b.marks.find((m) => m.id === label.id);
-    save({
+    const next = {
       ...b,
       marks: existing
         ? b.marks.map((m) => (m.id === label.id ? label : m))
         : [...b.marks, label],
-    });
+    };
+    if (automatic) {
+      // Recognition belongs to the drawn stroke. Undo must remove writing on the first press.
+      const add = (snapshot: NoteBody) =>
+        d.sources?.every((id) => snapshot.marks.some((m) => m.id === id))
+          ? { ...snapshot, marks: [...snapshot.marks, label] }
+          : snapshot;
+      undo.current = undo.current.map(add);
+      current.current = next;
+      edit(next);
+    } else save(next);
     return label;
   }
   function restore(label: Draft) {
@@ -259,21 +426,33 @@ export default function Sketch({
     const { width: w, height: h } = sheet.current.getBoundingClientRect();
     if (!w || !h) return;
     const strokes = rawStrokes.map((s) => projectInk(s, w, h));
-    const box = bounds(strokes),
-      width = ((box.right - box.left) * w) / 1000,
-      height = ((box.bottom - box.top) * h) / 1000;
+    const box = bounds(strokes);
+    const yUnits = (box.top * h) / (1000 * w);
     const source: Draft = {
       x: box.left,
-      sheetRatio: h / w,
-      y: box.top,
+      sheetRatio: kind === "board" ? 1 : h / w,
+      offsetY: kind === "board" ? Math.floor(yUnits) : undefined,
+      y: kind === "board" ? (yUnits - Math.floor(yUnits)) * 1000 : box.top,
+      fontScale: Math.min(
+        490,
+        (Math.max(
+          15,
+          Math.min(58, (((box.bottom - box.top) * h) / 1000) * 1.18),
+        ) *
+          1000) /
+          w,
+      ),
       color: g.color,
       text: "",
       sources: strokes.map((s) => s.id),
     };
-    const version = generation.current;
+    const version = generation.current,
+      run = ++g.run;
+    recentlyRead.current = { group: g, at: performance.now() };
     const valid = () =>
       mounted.current &&
       version === generation.current &&
+      run === g.run &&
       rawStrokes.every((s) => current.current.marks.includes(s));
     const ocr = (ink: Ink[]) => recognize(ink, w, h, lang);
     setStatus("reading");
@@ -283,53 +462,41 @@ export default function Sketch({
         format: Label["format"],
         guess = "";
       if (g.tool === "math") {
-        text = await penEquation(strokes, w, h, ocr);
-        if (text) format = "math";
-      } else if (
-        height <= Math.max(80, Math.min(148, h * 0.24)) &&
-        width <= w * 0.96 &&
-        strokes.length <= 100
-      ) {
-        const math = penSymbol(strokes, w, h, false);
-        const lone = strokes.length === 1 ? strokes[0].points : null;
-        const largeLoop =
-          lone &&
-          Math.min(width, height) > 55 &&
-          Math.hypot(
-            ((lone[0][0] - lone.at(-1)![0]) * w) / 1000,
-            ((lone[0][1] - lone.at(-1)![1]) * h) / 1000,
-          ) <
-            Math.max(width, height) * 0.16;
-        if (math && kind === "notebook") {
-          text = math;
-          format = "math";
-        } else if (!math && !largeLoop && (width > 3 || height > 3)) {
-          const operator = penSymbol(strokes, w, h, true);
-          if (["+", "-", "=", "<", ">", "/"].includes(operator))
-            text = operator;
-          else {
-            const vector = penAscii(strokes, w, h);
-            const read = vector
-              ? { text: vector, confident: true }
-              : await ocr(strokes);
-            guess = read.text.trim();
-            if (read.confident && /^[\x20-\x7e]+$/.test(guess)) text = guess;
-            if (
-              read.confident &&
-              kind === "notebook" &&
-              [...guess].length === 1 &&
-              mathGlyph(guess)
-            ) {
-              text = toLatex(guess);
-              format = "math";
-            }
-          }
-        }
+        const results = new Map<string, OcrResult>();
+        const lookup = async (group: Ink[]): Promise<OcrResult> => {
+          const key = group.map((s) => s.id).join(",");
+          const cached = results.get(key);
+          if (cached) return cached;
+          const value = await evaluate(group);
+          results.set(key, value);
+          return value;
+        };
+        const evaluate = async (group: Ink[]): Promise<OcrResult> => {
+          const glyph = await readGlyph(group, w, h, true);
+          if (glyph.confident || glyph.keepInk) return glyph;
+          const fallback = await ocr(group);
+          return fallback.confident &&
+            /^[0-9a-zA-Z+*/=().,<>^_ -]+$/.test(fallback.text)
+            ? fallback
+            : glyph;
+        };
+        text = await penEquation(strokes, w, h, lookup);
+        if (!text && valid())
+          guess = await penEquation(strokes, w, h, async (group) => {
+            const r = await lookup(group);
+            return { ...r, confident: !r.keepInk && !!r.text };
+          });
+        format = "math";
+      } else {
+        const result = await readText(strokes, w, h, lang);
+        guess = result.text;
+        if (result.confident) text = guess;
       }
       if (!valid()) return;
       if (text) {
-        const label = applyLabel({ ...source, text, format });
+        const label = applyLabel({ ...source, text, format }, true);
         if (label) {
+          g.label = label.id;
           setSuggestion(label);
           setStatus(format ? "math" : "text");
         }
@@ -358,37 +525,85 @@ export default function Sketch({
   function startBatch(p: Point, rect: DOMRect): Batch | null {
     clearTimer();
     if (tool === "ink") return null;
-    const last = batch.current;
+    const recent = recentlyRead.current;
+    const last =
+      batch.current ??
+      (recent &&
+      performance.now() - recent.at < 2750 &&
+      recent.group.tool === tool &&
+      recent.group.color === prefs.color
+        ? recent.group
+        : null);
     if (last) {
       const prev = current.current.marks.filter(
         (m): m is Ink => m.type === "ink" && m.group === last.id,
       );
       if (prev.length) {
         const b = bounds(
-            prev.map((s) => projectInk(s, rect.width, rect.height)),
-          ),
-          dy =
-            (Math.max(0, b.top - p[1], p[1] - b.bottom) * rect.height) / 1000,
-          dx = (Math.max(0, b.left - p[0], p[0] - b.right) * rect.width) / 1000;
+          prev.map((s) => projectInk(s, rect.width, rect.height)),
+        );
         const height = ((b.bottom - b.top) * rect.height) / 1000;
+        const dx =
+          (Math.max(0, b.left - p[0], p[0] - b.right) * rect.width) / 1000;
+        const dy =
+          (Math.max(0, b.top - p[1], p[1] - b.bottom) * rect.height) / 1000;
+        const sameLine =
+          dy <=
+          (tool === "math"
+            ? Math.max(62, height * 1.4)
+            : Math.max(19, height * 0.66));
         if (
-          dy >
-            (tool === "math"
-              ? Math.max(64, height * 1.6)
-              : Math.max(26, height * 0.78)) ||
-          dx > Math.max(52, height * 1.5) ||
-          prev.length >= 72
-        )
-          launch(last);
+          sameLine &&
+          dx <= Math.max(27, height * (batch.current ? 1.55 : 0.8)) &&
+          prev.length < 90
+        ) {
+          if (!batch.current) {
+            last.run++;
+            batch.current = last;
+          }
+        } else if (batch.current) launch(last);
       }
     }
     if (!batch.current)
-      batch.current = { id: crypto.randomUUID(), tool, color: prefs.color };
+      batch.current = {
+        id: crypto.randomUUID(),
+        tool,
+        color: prefs.color,
+        run: 0,
+      };
     return batch.current;
   }
   function down(e: ReactPointer<SVGSVGElement>) {
-    if (e.button !== 0 || !e.isPrimary) return;
+    if (e.button === 2) {
+      e.preventDefault();
+      if (!pen || tool !== "eraser") toggleEraser();
+      return;
+    }
+    if (
+      (e.button !== 0 && !(e.pointerType === "pen" && e.button === 5)) ||
+      !e.isPrimary ||
+      erasing.current
+    )
+      return;
+    if (e.pointerType === "pen") lastStylus.current = performance.now();
+    if (
+      e.pointerType === "touch" &&
+      (performance.now() - lastStylus.current < 850 ||
+        e.width > 36 ||
+        e.height > 36)
+    )
+      return;
     const rect = e.currentTarget.getBoundingClientRect();
+    if (
+      (pen && tool === "eraser") ||
+      (e.pointerType === "pen" && e.button === 5)
+    ) {
+      if (!contact.current) {
+        e.preventDefault();
+        beginErasing(e, rect);
+      }
+      return;
+    }
     const p = samplePoint(e.nativeEvent, rect);
     if (!pen) {
       if (kind === "board")
@@ -401,13 +616,6 @@ export default function Sketch({
         });
       return;
     }
-    if (e.pointerType === "pen") lastStylus.current = performance.now();
-    if (
-      e.pointerType === "touch" &&
-      performance.now() - lastStylus.current < 850
-    )
-      return;
-    if (e.pointerType === "touch" && (e.width > 36 || e.height > 36)) return;
     const previous = contact.current;
     if (previous) {
       if (e.pointerType !== "pen" || previous.pointerType !== "touch") return;
@@ -418,27 +626,52 @@ export default function Sketch({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const g = startBatch(p, rect);
+    // Sample in a nearby band so deep-board coordinates keep subpixel precision.
+    const offsetY =
+      kind === "board"
+        ? Math.max(
+            0,
+            2 * Math.floor((e.clientY - rect.top) / (2 * rect.width)) - 2,
+          )
+        : 0;
+    const captureRect =
+      kind === "board"
+        ? new DOMRect(
+            rect.left,
+            rect.top + offsetY * rect.width,
+            rect.width,
+            Math.max(6 * rect.width, visibleHeight * 2 + 2 * rect.width),
+          )
+        : rect;
     const ink: Ink = {
       type: "ink",
       id: crypto.randomUUID(),
       color: prefs.color,
-      sheetRatio: rect.height / rect.width,
+      sheetRatio: captureRect.height / captureRect.width,
+      ...(offsetY ? { offsetY } : {}),
       width: prefs.width,
       sensitivity: prefs.sensitivity,
-      points: [p],
+      points: [samplePoint(e.nativeEvent, captureRect)],
       ...(g ? { group: g.id } : {}),
     };
     contact.current = {
       pointer: e.pointerId,
       pointerType: e.pointerType,
       ink,
-      rect,
+      rect: captureRect,
       tool,
       batch: g,
     };
     setActive({ ...ink });
   }
   function move(e: ReactPointer<SVGSVGElement>) {
+    if (erasing.current?.pointer === e.pointerId) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      for (const s of e.nativeEvent.getCoalescedEvents?.() ?? [])
+        eraseAt(s, rect);
+      eraseAt(e.nativeEvent, rect);
+      return;
+    }
     const c = contact.current;
     if (!c || c.pointer !== e.pointerId) return;
     if (e.pointerType === "pen") lastStylus.current = performance.now();
@@ -456,6 +689,20 @@ export default function Sketch({
       });
   }
   function finish(e: ReactPointer<SVGSVGElement>, cancelled = false) {
+    const drag = erasing.current;
+    if (drag?.pointer === e.pointerId) {
+      if (!cancelled)
+        eraseAt(e.nativeEvent, e.currentTarget.getBoundingClientRect());
+      erasing.current = null;
+      setErasingIds(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId))
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      if (!cancelled && drag.removed.size) {
+        const b = current.current;
+        save({ ...b, marks: b.marks.filter((m) => !drag.removed.has(m.id)) });
+      }
+      return;
+    }
     const c = contact.current;
     if (!c || c.pointer !== e.pointerId) return;
     if (!cancelled)
@@ -473,7 +720,19 @@ export default function Sketch({
     if (e.currentTarget.hasPointerCapture(e.pointerId))
       e.currentTarget.releasePointerCapture(e.pointerId);
     const b = current.current;
-    save({ ...b, marks: [...b.marks, c.ink] });
+    if (cancelled) {
+      cancelRecognition();
+      return;
+    }
+    const prior = c.batch?.label;
+    if (prior && c.batch) c.batch.label = undefined;
+    save({
+      ...b,
+      marks: [
+        ...(prior ? b.marks.filter((m) => m.id !== prior) : b.marks),
+        c.ink,
+      ],
+    });
     if (c.batch && !cancelled) {
       setStatus("waiting");
       const g = c.batch;
@@ -482,7 +741,7 @@ export default function Sketch({
           timer.current = null;
           launch(g);
         },
-        g.tool === "math" ? 1600 : 1100,
+        g.tool === "math" ? 2200 : 1450,
       );
     } else {
       batch.current = null;
@@ -493,7 +752,10 @@ export default function Sketch({
     if (kind === "board") {
       setDraft({
         x: 90,
-        y: 100,
+        y: Math.min(
+          990,
+          (((scroller.current?.scrollTop ?? 0) + 60) * 1000) / size.h,
+        ),
         sheetRatio: size.h / size.w,
         color: prefs.color,
         text: "",
@@ -518,20 +780,25 @@ export default function Sketch({
           "Gõ ghi chú. Dùng $…$ cho công thức trong dòng.",
           "Type your notes. Use $…$ for inline math.",
         )
-    : tool === "ink"
+    : tool === "eraser"
       ? t(
-          "Vẽ tự do. Mọi nét đều được giữ nguyên.",
-          "Draw freely. Every stroke stays as drawn.",
+          "Lướt qua nét để tẩy. Nhấn E để trở lại bút.",
+          "Drag across a stroke to erase it. Press E to return to the pen.",
         )
-      : tool === "math"
+      : tool === "ink"
         ? t(
-            "Viết ký hiệu hoặc biểu thức rồi nhấc bút.",
-            "Write a symbol or expression, then lift your pen.",
+            "Vẽ tự do. Mọi nét đều được giữ nguyên.",
+            "Draw freely. Every stroke stays as drawn.",
           )
-        : t(
-            "Viết và tạm dừng để chỉnh chữ ASCII. Nét khác được giữ lại.",
-            "Write, then pause to tidy ASCII text. Other marks stay as ink.",
-          );
+        : tool === "math"
+          ? t(
+              "Viết ký hiệu hoặc biểu thức rồi nhấc bút.",
+              "Write a symbol or expression, then lift your pen.",
+            )
+          : t(
+              "Viết và tạm dừng để chỉnh chữ ASCII. Nét khác được giữ lại.",
+              "Write, then pause to tidy ASCII text. Other marks stay as ink.",
+            );
   const isMath = draft?.format === "math",
     restored = t("Khôi phục nét gốc", "Restore original ink");
   return (
@@ -540,26 +807,79 @@ export default function Sketch({
         kind={kind}
         prefs={prefs}
         change={change}
-        canUndo={!!undo.current.length}
+        toggleEraser={toggleEraser}
+        canUndo={!!undo.current.length || (pen && !!body.marks.length)}
         canRedo={!!redo.current.length}
         undo={() => history(true)}
         redo={() => history(false)}
         insert={insert}
       />
-      <div className="note-scroll">
+      <div
+        className={"note-scroll" + (kind === "board" ? " board-scroll" : "")}
+        ref={scroller}
+        onScroll={growBoard}
+        tabIndex={kind === "board" ? 0 : undefined}
+        aria-label={
+          kind === "board"
+            ? t("Bảng trắng cuộn dọc", "Scrollable whiteboard")
+            : undefined
+        }
+        onTouchStart={(e) => {
+          if (kind !== "board" || e.touches.length !== 2) return;
+          const c = contact.current;
+          if (c?.pointerType === "pen") return;
+          if (c?.pointerType === "touch") {
+            contact.current = null;
+            setActive(null);
+          }
+          pan.current = {
+            y: (e.touches[0].clientY + e.touches[1].clientY) / 2,
+            scroll: e.currentTarget.scrollTop,
+          };
+        }}
+        onTouchMove={(e) => {
+          if (pan.current && e.touches.length === 2)
+            e.currentTarget.scrollTop =
+              pan.current.scroll +
+              pan.current.y -
+              (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        }}
+        onTouchEnd={(e) => {
+          if (e.touches.length < 2) pan.current = null;
+        }}
+        onTouchCancel={() => {
+          pan.current = null;
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (!pen || tool !== "eraser") toggleEraser();
+        }}
+      >
         <div
           className={
-            "note-surface " + kind + (pen ? " mode-write" : " mode-type")
+            "note-surface " +
+            kind +
+            (pen
+              ? tool === "eraser"
+                ? " mode-erase"
+                : " mode-write"
+              : " mode-type")
           }
           style={
-            extent
+            kind === "board"
               ? {
-                  minHeight:
-                    "max(var(--note-min-height, 540px), " +
-                    Math.ceil(extent * size.w + 36) +
-                    "px)",
+                  minHeight: Math.ceil(
+                    Math.max(
+                      boardRoom,
+                      2 * visibleHeight,
+                      1080,
+                      extent * size.w + 160,
+                    ),
+                  ),
                 }
-              : undefined
+              : extent
+                ? { minHeight: Math.max(540, Math.ceil(extent * size.w + 36)) }
+                : undefined
           }
           ref={sheet}
         >
@@ -598,17 +918,26 @@ export default function Sketch({
             onLostPointerCapture={(e) => finish(e, true)}
           >
             {body.marks.map((m) =>
-              m.type === "ink" && !hidden.has(m.id) ? (
-                <StrokeShape key={m.id} stroke={m} w={size.w} h={size.h} />
+              m.type === "ink" &&
+              !hidden.has(m.id) &&
+              !erasingIds?.has(m.id) ? (
+                <StrokeShape
+                  key={m.id}
+                  stroke={m}
+                  w={size.w}
+                  h={legacyHeight}
+                />
               ) : null,
             )}
             {active && <StrokeShape stroke={active} w={size.w} h={size.h} />}
           </svg>
           {body.marks.map(
             (m) =>
-              m.type === "label" && (
+              m.type === "label" &&
+              !erasingIds?.has(m.id) && (
                 <button
                   key={m.id}
+                  data-label-id={m.id}
                   type="button"
                   className="board-word"
                   title={
@@ -619,10 +948,16 @@ export default function Sketch({
                   tabIndex={pen ? -1 : 0}
                   style={{
                     color: m.color,
+                    fontSize: m.fontScale
+                      ? Math.max(10, (m.fontScale * size.w) / 1000)
+                      : undefined,
+                    maxWidth:
+                      "calc(" + (100 - Math.min(96, m.x / 10)) + "% - 2px)",
                     left: Math.min(96, m.x / 10) + "%",
                     top: m.sheetRatio
-                      ? (m.y * size.w * m.sheetRatio) / 1000
-                      : Math.min(97, m.y / 10) + "%",
+                      ? (m.offsetY ?? 0) * size.w +
+                        (m.y * size.w * m.sheetRatio) / 1000
+                      : Math.min(0.97, m.y / 1000) * legacyHeight,
                     pointerEvents: pen ? "none" : "auto",
                   }}
                   onClick={() => setDraft(m)}
@@ -636,6 +971,41 @@ export default function Sketch({
       <div className="ink-status" aria-live="polite">
         {busy > 0 && <LoaderCircle className="spin" />}
         {status ? t(messages[status][0], messages[status][1]) : hint}
+        {status === "waiting" && batch.current && (
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => {
+              const g = batch.current;
+              if (g) {
+                clearTimer();
+                launch(g);
+              }
+            }}
+          >
+            {t("Nhận dạng ngay", "Recognize now")}
+          </button>
+        )}
+        {suggestion && !suggestion.id && suggestion.text && (
+          <button
+            className="text-link candidate"
+            type="button"
+            onClick={() => {
+              const label = applyLabel(suggestion);
+              if (label) {
+                setSuggestion(label);
+                setStatus(label.format ? "math" : "text");
+              }
+            }}
+          >
+            {t("Dùng", "Use")}{" "}
+            {suggestion.format ? (
+              <Formula source={suggestion.text} />
+            ) : (
+              suggestion.text
+            )}
+          </button>
+        )}
         {suggestion && (
           <button
             type="button"

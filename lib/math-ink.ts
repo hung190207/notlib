@@ -182,9 +182,9 @@ export function penSymbol(
 }
 type Bounds = { l: number; r: number; t: number; b: number };
 function box(stroke: Ink): Bounds {
-  let l = 1000,
+  let l = Infinity,
     r = 0,
-    t = 1000,
+    t = Infinity,
     b = 0;
   for (const [x, y] of stroke.points) {
     l = Math.min(l, x);
@@ -194,7 +194,7 @@ function box(stroke: Ink): Bounds {
   }
   return { l, r, t, b };
 }
-export type OcrResult = { text: string; confident: boolean };
+export type OcrResult = { text: string; confident: boolean; keepInk?: boolean };
 export async function penEquation(
   strokes: Ink[],
   w: number,
@@ -202,145 +202,208 @@ export async function penEquation(
   ocr: (s: Ink[]) => Promise<OcrResult>,
   depth = 0,
 ): Promise<string> {
-  const whole = penSymbol(strokes, w, h, true);
-  if (whole) return whole;
-  if (!strokes.length || strokes.length > 72) return "";
-  const boxes = strokes
-    .map((s) => ({ stroke: s, ...box(s) }))
-    .sort((a, b) => a.l - b.l);
-  if (depth < 3 && boxes.length > 1) {
-    for (const radical of boxes) {
-      if (penSymbol([radical.stroke], w, h, true) !== "\\sqrt{}") continue;
-      const span = radical.r - radical.l,
-        other = boxes.filter((item) => item !== radical);
-      const inside = other.every(
-        (item) =>
-          (item.l + item.r) / 2 > radical.l + 0.32 * span &&
-          item.l >= radical.l + 0.16 * span &&
-          item.r <= radical.r + 0.13 * span &&
-          item.t >= radical.t - (2 * 1000) / h &&
-          item.b <= radical.b + (radical.b - radical.t) * 0.45,
-      );
-      if (inside) {
-        const content = await penEquation(
-          other.map((item) => item.stroke),
+  if (!strokes.length || strokes.length > 100 || depth > 6) return "";
+  type Atom = Bounds & { items: Ink[]; tex?: string };
+  let atoms: Atom[] = strokes.map((stroke) => ({
+    ...box(stroke),
+    items: [stroke],
+  }));
+  const merge = (items: Atom[], tex?: string): Atom => ({
+    l: Math.min(...items.map((x) => x.l)),
+    r: Math.max(...items.map((x) => x.r)),
+    t: Math.min(...items.map((x) => x.t)),
+    b: Math.max(...items.map((x) => x.b)),
+    items: items.flatMap((x) => x.items),
+    tex,
+  });
+  const read = (a: Atom[]) =>
+    a.length === 1 && a[0].tex
+      ? Promise.resolve(a[0].tex!)
+      : penEquation(
+          a.flatMap((x) => x.items),
           w,
           h,
           ocr,
           depth + 1,
         );
-        if (content) return "\\sqrt{" + content + "}";
-      }
-    }
-    const bars = boxes
-      .filter(
-        (b) =>
-          ((b.r - b.l) * w) / 1000 >= 16 &&
-          (b.r - b.l) * w > 5 * Math.max((b.b - b.t) * h, 1),
-      )
-      .sort((a, b) => b.r - b.l - (a.r - a.l));
-    for (const bar of bars) {
-      if (penSymbol([bar.stroke], w, h, true) !== "-") continue;
+  const replace = (parts: Atom[], tex: string) => {
+    const selected = new Set(parts);
+    atoms = [...atoms.filter((a) => !selected.has(a)), merge(parts, tex)];
+  };
+  // Collapse spatial constructs while retaining operands on their left and right.
+  if (depth < 6) {
+    for (const bar of [...atoms].sort((a, b) => b.r - b.l - (a.r - a.l))) {
+      if (!atoms.includes(bar)) continue;
       const span = bar.r - bar.l,
-        middle = (bar.t + bar.b) / 2,
-        padding = (2 * 1000) / h;
-      const other = boxes.filter((x) => x !== bar);
+        width = (span * w) / 1000,
+        mid = (bar.t + bar.b) / 2,
+        pad = (2 * 1000) / h;
       if (
-        !other.every(
-          (x) => x.l >= bar.l - 0.16 * span && x.r <= bar.r + 0.16 * span,
-        )
+        width < 13 ||
+        width < 5 * Math.max(((bar.b - bar.t) * h) / 1000, 1) ||
+        penSymbol(bar.items, w, h, true) !== "-"
       )
         continue;
-      const above = other.filter(
-        (x) => x.b < middle + padding && (x.t + x.b) / 2 < middle - padding,
+      const local = atoms.filter(
+        (a) =>
+          a !== bar &&
+          a.l >= bar.l - span * 0.18 &&
+          a.r <= bar.r + span * 0.18 &&
+          (Math.abs((a.t + a.b) / 2 - mid) * h) / 1000 <= width * 1.3 + 12,
       );
-      const below = other.filter(
-        (x) => x.t > middle - padding && (x.t + x.b) / 2 > middle + padding,
+      const above = local.filter(
+        (a) => a.b <= mid + pad && (a.t + a.b) / 2 < mid - pad,
+      );
+      const below = local.filter(
+        (a) => a.t >= mid - pad && (a.t + a.b) / 2 > mid + pad,
       );
       if (
         !above.length ||
         !below.length ||
-        above.length + below.length !== other.length
+        local.length !== above.length + below.length
       )
         continue;
-      const numerator = await penEquation(
-        above.map((x) => x.stroke),
-        w,
-        h,
-        ocr,
-        depth + 1,
+      const n = await read(above),
+        d = await read(below);
+      if (n && d) replace([bar, ...local], "\\frac{" + n + "}{" + d + "}");
+    }
+    for (const radical of [...atoms]) {
+      if (
+        radical.tex ||
+        !atoms.includes(radical) ||
+        penSymbol(radical.items, w, h, true) !== "\\sqrt{}"
+      )
+        continue;
+      const span = radical.r - radical.l;
+      const inside = atoms.filter(
+        (a) =>
+          a !== radical &&
+          (a.l + a.r) / 2 > radical.l + 0.32 * span &&
+          a.l >= radical.l + 0.16 * span &&
+          a.r <= radical.r + 0.13 * span &&
+          a.t >= radical.t - (3 * 1000) / h &&
+          a.b <= radical.b + (radical.b - radical.t) * 0.48,
       );
-      const denominator = await penEquation(
-        below.map((x) => x.stroke),
-        w,
-        h,
-        ocr,
-        depth + 1,
-      );
-      if (numerator && denominator)
-        return "\\frac{" + numerator + "}{" + denominator + "}";
+      if (!inside.length) continue;
+      const content = await read(inside);
+      if (content) replace([radical, ...inside], "\\sqrt{" + content + "}");
     }
   }
-  const groups: { r: number; t: number; b: number; items: Ink[] }[] = [];
-  for (const item of boxes) {
-    const prev = groups.at(-1);
-    if (prev && item.l <= prev.r + (3 * 1000) / w) {
-      prev.r = Math.max(prev.r, item.r);
-      prev.t = Math.min(prev.t, item.t);
-      prev.b = Math.max(prev.b, item.b);
-      prev.items.push(item.stroke);
-    } else
-      groups.push({ r: item.r, t: item.t, b: item.b, items: [item.stroke] });
+  // An integral or summation with a small limit directly over/under its sign.
+  for (const head of [...atoms]) {
+    if (head.tex || !atoms.includes(head)) continue;
+    const sign = penSymbol(head.items, w, h, true);
+    if (!["\\sum", "\\int"].includes(sign)) continue;
+    const span = head.r - head.l,
+      height = head.b - head.t,
+      cx = (head.r + head.l) / 2;
+    const over = atoms.filter(
+      (a) =>
+        a !== head &&
+        a.b <= head.t + height * 0.12 &&
+        a.b >= head.t - height * 0.65 &&
+        Math.abs((a.l + a.r) / 2 - cx) <
+          Math.max(span * 0.85, ((height * h) / w) * 0.42),
+    );
+    const under = atoms.filter(
+      (a) =>
+        a !== head &&
+        a.t >= head.b - height * 0.1 &&
+        a.t <= head.b + height * 0.55 &&
+        Math.abs((a.l + a.r) / 2 - cx) <
+          Math.max(span * 0.85, ((height * h) / w) * 0.42),
+    );
+    if (!over.length && !under.length) continue;
+    const top = over.length ? await read(over) : "",
+      bottom = under.length ? await read(under) : "";
+    if ((!over.length || top) && (!under.length || bottom))
+      replace(
+        [head, ...over, ...under],
+        sign +
+          (bottom ? "_{" + bottom + "}" : "") +
+          (top ? "^{" + top + "}" : ""),
+      );
   }
-  if (groups.length > 16) return "";
-  const heights = groups.map((g) => g.b - g.t).sort((a, b) => a - b);
-  const typical = heights[Math.ceil(0.65 * (heights.length - 1))];
-  const baselines = groups
-    .filter((g) => g.b - g.t >= typical * 0.82)
-    .map((g) => g.t)
-    .sort((a, b) => a - b);
-  const top = baselines[Math.floor(baselines.length / 2)];
+  const groups: Atom[] = [];
+  for (const a of atoms.sort((a, b) => a.l - b.l)) {
+    const prev = groups.at(-1);
+    if (prev && !prev.tex && !a.tex && a.l <= prev.r + (1.5 * 1000) / w) {
+      groups[groups.length - 1] = merge([prev, a]);
+    } else groups.push(a);
+  }
+  if (groups.length > 44) return "";
   const tokens: string[] = [];
-  for (const group of groups) {
-    let token = penSymbol(group.items, w, h, true);
+  let anchor: Atom | undefined;
+  let scriptKind = "",
+    scriptParts: string[] = [];
+  const finishScript = () => {
+    if (scriptParts.length) {
+      tokens.push(scriptKind + "{" + scriptParts.join(" ") + "}");
+      scriptParts = [];
+    }
+  };
+  for (const g of groups) {
+    let token = g.tex || penSymbol(g.items, w, h, true);
     if (!token) {
-      const vector = penAscii(group.items, w, h);
-      const read = vector
-        ? { text: vector, confident: true }
-        : await ocr(group.items);
+      const v = penAscii(g.items, w, h);
+      const result = v ? { text: v, confident: true } : await ocr(g.items);
       if (
-        !read.confident ||
-        !read.text ||
-        ![...read.text].every(
-          (c) => /[0-9A-Za-z+*/=().,<>^_ \-]/.test(c) || toLatex(c) !== c,
+        !result.confident ||
+        !result.text ||
+        !/^(?:\\(?:[A-Za-z]+(?:\{\})?|[{}#$%&])|[0-9a-zA-Z+*/=().,<>^_!| :\[\]-]|[^\x00-\x7f])+$/.test(
+          result.text,
         )
       )
         return "";
-      token = toLatex(read.text);
+      token = toLatex(result.text);
     }
-    const height = group.b - group.t;
+    const height = g.b - g.t;
+    let script = "";
     if (
-      tokens.length &&
-      typical > 0 &&
-      height < typical * 0.81 &&
-      group.b < top + typical * 0.6
-    )
-      token = "^{" + token + "}";
-    else if (
-      tokens.length &&
-      typical > 0 &&
-      height < typical * 0.81 &&
-      group.t > top + typical * 0.62
-    )
-      token = "_{" + token + "}";
-    tokens.push(token);
+      anchor &&
+      !g.tex &&
+      height > (2 * 1000) / h &&
+      height < (anchor.b - anchor.t) * 0.86 &&
+      ((g.l - anchor.r) * w) / 1000 <
+        Math.max(28, (((anchor.b - anchor.t) * h) / 1000) * 2.2)
+    ) {
+      if (g.b < anchor.t + (anchor.b - anchor.t) * 0.62) script = "^";
+      else if (g.t > anchor.t + (anchor.b - anchor.t) * 0.6) script = "_";
+    }
+    if (script) {
+      if (scriptKind !== script) finishScript();
+      scriptKind = script;
+      scriptParts.push(token);
+    } else {
+      finishScript();
+      tokens.push(token);
+      if (height > (2 * 1000) / h) anchor = g;
+    }
   }
-  return tokens.join(" ");
+  finishScript();
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] !== "\\times") continue;
+    const prev = tokens[i - 1],
+      next = tokens[i + 1];
+    if (
+      !prev ||
+      !next ||
+      /^[\^_]/.test(next) ||
+      /^[+=<>\-]$/.test(prev) ||
+      /^[+=<>\-]$/.test(next)
+    )
+      tokens[i] = "x";
+  }
+  return tokens.join(" ").replace(/\s+([\^_]\{)/g, "$1");
 }
 
 // Extra exemplars rescue clear single-stroke glyphs that line OCR commonly misses.
 // Nearly indistinguishable shapes such as O/0 and l/1 rely on OCR context.
 const asciiTemplates = [
+  pattern("t", false, "52,16 47,29 42,66 44,81 50,85 60,80", "24,44 68,42"),
+  pattern("J", false, "77,13 76,64 72,80 62,88 46,89 31,81 26,71"),
+  pattern("(", false, "64,10 43,34 38,51 42,67 62,89"),
+  pattern(")", false, "36,10 58,35 62,51 58,67 36,89"),
   pattern("A", false, "13,88 45,12 51,8 86,88", "27,63 71,63"),
   pattern(
     "B",

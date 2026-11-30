@@ -5,6 +5,7 @@ import {
   type NoteBody,
   fileLimit,
   bodyLimit,
+  sheetId,
   bookFields,
 } from "./types";
 
@@ -195,14 +196,24 @@ async function auth(req: Request, db: D1Database, action: string, now: number) {
     "Set-Cookie": cookie(req, raw, remember ? 30 * 86400 : undefined),
   });
 }
-function validNote(o: unknown): o is NoteBody {
+function validNote(
+  o: unknown,
+  notebookCover: boolean,
+  board: boolean,
+): o is NoteBody {
   const b = o as NoteBody;
   if (
     !b ||
     typeof b.text !== "string" ||
     b.text.length > 160000 ||
     !Array.isArray(b.marks) ||
-    b.marks.length > 3600
+    b.marks.length > 3600 ||
+    (b.sheets !== undefined &&
+      (!notebookCover ||
+        !Array.isArray(b.sheets) ||
+        b.sheets.length > 10000 ||
+        new Set(b.sheets).size !== b.sheets.length ||
+        !b.sheets.every((id) => typeof id === "string" && sheetId.test(id))))
   )
     return false;
   const coord = (v: unknown) =>
@@ -214,15 +225,24 @@ function validNote(o: unknown): o is NoteBody {
       m.id.length <= 64 &&
       typeof m.color === "string" &&
       /^#[a-f\d]{6}$/i.test(m.color) &&
+      (m.offsetY === undefined ||
+        (board &&
+          Number.isSafeInteger(m.offsetY) &&
+          m.offsetY >= 0 &&
+          m.offsetY <= 1000000)) &&
       (m.sheetRatio === undefined ||
         (Number.isFinite(m.sheetRatio) &&
           m.sheetRatio > 0 &&
-          m.sheetRatio <= 64)) &&
+          m.sheetRatio <= (board ? 1000000 : 64))) &&
       (m.type === "label"
         ? coord(m.x) &&
           coord(m.y) &&
           typeof m.text === "string" &&
           m.text.length <= 1500 &&
+          (m.fontScale === undefined ||
+            (Number.isFinite(m.fontScale) &&
+              m.fontScale > 0 &&
+              m.fontScale <= 500)) &&
           (m.format === undefined || m.format === "math") &&
           (m.sources === undefined ||
             (Array.isArray(m.sources) &&
@@ -431,14 +451,44 @@ export async function handleNotlib(
     }
     if (sub === "notes") {
       const page = Number(pagePart);
+      const boardPart = /^board-part-([0-9a-f]{64})$/.exec(kind ?? "");
       if (
         !pagePart ||
         !Number.isInteger(page) ||
         page < 0 ||
         page >= book.pages ||
-        !["notebook", "board"].includes(kind)
+        !(
+          boardPart ||
+          ["notebook", "board"].includes(kind) ||
+          (kind?.startsWith("notebook-") && sheetId.test(kind.slice(9)))
+        )
       )
         fail(400, "Trang ghi chú không hợp lệ.");
+      if (boardPart) {
+        if (req.method === "GET") {
+          const row = await db
+            .prepare(
+              "SELECT body FROM page_notes WHERE book=? AND page=? AND kind=?",
+            )
+            .bind(id, page, kind)
+            .first<{ body: string }>();
+          if (!row) fail(404, "Không tìm thấy.");
+          return json({ marks: JSON.parse(row.body) });
+        }
+        if (req.method !== "PUT") fail(405, "Thao tác không hợp lệ.");
+        const { marks } = await decode(req, bodyLimit);
+        if (!validNote({ text: "", marks }, false, true))
+          fail(400, "Ghi chú không hợp lệ hoặc quá dài.");
+        const encoded = JSON.stringify(marks);
+        if (hash(encoded) !== boardPart[1]) fail(400, "Dữ liệu không hợp lệ.");
+        await db
+          .prepare(
+            "INSERT INTO page_notes(book,page,kind,body,revision,updated) VALUES(?,?,?,?,1,?) ON CONFLICT(book,page,kind) DO UPDATE SET updated=excluded.updated",
+          )
+          .bind(id, page, kind, encoded, now)
+          .run();
+        return json({ saved: true });
+      }
       const lookup = async () => {
         const n = await db
           .prepare(
@@ -446,16 +496,70 @@ export async function handleNotlib(
           )
           .bind(id, page, kind)
           .first<{ body: string; revision: number }>();
-        return n
-          ? { body: JSON.parse(n.body), revision: n.revision }
-          : { body: { text: "", marks: [] }, revision: 0 };
+        if (!n)
+          return { body: { text: "", marks: [] } as NoteBody, revision: 0 };
+        const stored = JSON.parse(n.body);
+        if (kind === "board" && Array.isArray(stored.parts)) {
+          const body: NoteBody = { text: stored.text, marks: [] };
+          if (u.searchParams.get("parts") === "1")
+            return { body, parts: stored.parts, revision: n.revision };
+          for (const part of stored.parts) {
+            const chunk = await db
+              .prepare(
+                "SELECT body FROM page_notes WHERE book=? AND page=? AND kind=?",
+              )
+              .bind(id, page, "board-part-" + part)
+              .first<{ body: string }>();
+            if (!chunk) fail(503, "Kho dữ liệu chưa sẵn sàng.");
+            for (const mark of JSON.parse(chunk.body)) body.marks.push(mark);
+          }
+          return { body, revision: n.revision };
+        }
+        return { body: stored as NoteBody, revision: n.revision };
       };
       if (req.method === "GET") return json(await lookup());
       if (req.method === "PUT") {
-        const { body, revision } = await decode(req, bodyLimit);
-        if (!Number.isInteger(revision) || revision < 0 || !validNote(body))
+        const { body, revision, parts } = await decode(req, bodyLimit);
+        if (
+          !Number.isInteger(revision) ||
+          revision < 0 ||
+          !validNote(body, kind === "notebook", kind === "board")
+        )
           fail(400, "Ghi chú không hợp lệ hoặc quá dài.");
-        const content = JSON.stringify(body);
+        // Preserve the directory when an older client saves the first sheet of a notebook.
+        if (kind === "notebook" && revision > 0) {
+          const previous = await lookup();
+          if (previous.revision === revision && previous.body.sheets?.length) {
+            body.sheets = [
+              ...new Set([...previous.body.sheets, ...(body.sheets ?? [])]),
+            ];
+            if (body.sheets.length > 10000)
+              fail(400, "Ghi chú không hợp lệ hoặc quá dài.");
+          }
+        }
+        if (parts !== undefined) {
+          if (
+            kind !== "board" ||
+            !Array.isArray(parts) ||
+            parts.length > 10000 ||
+            body.marks.length ||
+            !parts.every(
+              (p) => typeof p === "string" && /^[0-9a-f]{64}$/.test(p),
+            )
+          )
+            fail(400, "Dữ liệu không hợp lệ.");
+          const count = await db
+            .prepare(
+              "SELECT COUNT(*) AS total FROM page_notes WHERE book=? AND page=? AND kind IN (SELECT 'board-part-' || value FROM json_each(?))",
+            )
+            .bind(id, page, JSON.stringify(parts))
+            .first<number>("total");
+          if (count !== new Set(parts).size)
+            fail(422, "Kho dữ liệu chưa sẵn sàng.");
+        }
+        const content = JSON.stringify(
+          parts ? { text: body.text, parts } : body,
+        );
         const result =
           revision === 0
             ? await db
@@ -478,7 +582,20 @@ export async function handleNotlib(
             },
             409,
           );
-        return json({ revision: revision + 1 });
+        if (kind === "board" && revision > 0 && revision % 24 === 0) {
+          // A grace period protects multipart uploads made concurrently by another tab.
+          await db
+            .prepare(
+              "DELETE FROM page_notes WHERE book=? AND page=? AND kind GLOB 'board-part-*' AND updated<? AND kind NOT IN (SELECT 'board-part-' || p.value FROM page_notes AS root, json_each(root.body,'$.parts') AS p WHERE root.book=? AND root.page=? AND root.kind='board')",
+            )
+            .bind(id, page, now - day, id, page)
+            .run()
+            .catch(() => {});
+        }
+        return json({
+          revision: revision + 1,
+          ...(body.sheets ? { sheets: body.sheets } : {}),
+        });
       }
     }
     if (!sub && req.method === "PATCH") {

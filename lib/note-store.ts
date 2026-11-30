@@ -1,6 +1,8 @@
 import { api, jsonOptions, ApiError, errorText } from "./client-api";
 import { emptyBody, type NoteBody, type PageNote } from "./types";
+import { openBoard, packBoard, type WireNote } from "./board-storage";
 type Entry = {
+  parts: Set<string>;
   body: NoteBody;
   revision: number;
   version: number;
@@ -30,6 +32,7 @@ export class NoteStore {
     if (!e) {
       e = {
         body: emptyBody(),
+        parts: new Set(),
         revision: 0,
         version: 0,
         saved: 0,
@@ -44,7 +47,10 @@ export class NoteStore {
     const e = this.get(key);
     if (e.ready || e.loading) return e.loading;
     e.issue = "";
-    e.loading = api<PageNote>("books/" + this.id + "/notes/" + key)
+    const url = "books/" + this.id + "/notes/" + key;
+    const board = key.endsWith("/board");
+    e.loading = api<WireNote>(url + (board ? "?parts=1" : ""))
+      .then((n) => (board ? openBoard(url, n, e.parts) : n))
       .then((n) => {
         e.body = n.body;
         e.revision = n.revision;
@@ -71,6 +77,19 @@ export class NoteStore {
     } else e.saved = e.version;
     this.notify();
   }
+  addSheet(key: string) {
+    const root = this.get(key);
+    if (
+      !root.ready ||
+      root.conflict ||
+      (root.body.sheets?.length ?? 0) >= 10000
+    )
+      return;
+    const id = crypto.randomUUID();
+    this.edit(key, { ...root.body, sheets: [...(root.body.sheets ?? []), id] });
+    this.get(key + "-" + id).ready = true;
+    return id;
+  }
   async flush(key: string): Promise<boolean> {
     const e = this.get(key);
     clearTimeout(e.timer);
@@ -82,18 +101,40 @@ export class NoteStore {
     }
     const version = e.version;
     e.issue = "";
-    e.sending = api<{ revision: number }>(
-      "books/" + this.id + "/notes/" + key,
-      jsonOptions("PUT", { revision: e.revision, body: e.body }),
-    )
+    const url = "books/" + this.id + "/notes/" + key;
+    const body = e.body,
+      revision = e.revision,
+      board = key.endsWith("/board");
+    e.sending = (async () => {
+      const packed = board ? await packBoard(url, body, e.parts) : { body };
+      const n = await api<{ revision: number; sheets?: string[] }>(
+        url + (board ? "?parts=1" : ""),
+        jsonOptions("PUT", { revision, ...packed }),
+      );
+      if (board) e.parts = new Set("parts" in packed ? packed.parts : []);
+      return n;
+    })()
       .then((n) => {
         e.revision = n.revision;
         e.saved = version;
+        if (n.sheets) {
+          const sheets = [...new Set([...n.sheets, ...(e.body.sheets ?? [])])];
+          if (sheets.join() !== e.body.sheets?.join())
+            e.body = { ...e.body, sheets };
+        }
       })
-      .catch((err) => {
+      .catch(async (err) => {
         e.issue = errorText(err);
-        if (err instanceof ApiError && err.status === 409)
-          e.conflict = err.data.latest as PageNote;
+        if (err instanceof ApiError && err.status === 409 && err.data.latest) {
+          const note = err.data.latest as WireNote;
+          try {
+            e.conflict = board ? await openBoard(url, note, e.parts) : note;
+          } catch (error) {
+            e.issue = errorText(error);
+            e.parts.clear();
+          }
+        }
+        if (err instanceof ApiError && err.status === 422) e.parts.clear();
       })
       .finally(() => {
         e.sending = undefined;
@@ -114,12 +155,14 @@ export class NoteStore {
     e.revision = n.revision;
     e.conflict = undefined;
     e.issue = "";
-    if (mine) void this.flush(key);
-    else {
-      e.body = n.body;
-      e.version++;
-      e.saved = e.version;
-    }
+    const localPapers = e.body.sheets ?? [],
+      remotePapers = n.body.sheets ?? [];
+    const sheets = [...new Set([...remotePapers, ...localPapers])];
+    e.body = mine ? e.body : n.body;
+    if (sheets.length) e.body = { ...e.body, sheets };
+    e.version++;
+    if (mine || sheets.length > remotePapers.length) void this.flush(key);
+    else e.saved = e.version;
     this.notify();
   }
   async flushAll() {

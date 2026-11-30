@@ -1,7 +1,7 @@
 import type { Ink, Mark, Point } from "./types";
 
 export type WritingMode = "keyboard" | "pen";
-export type PenTool = "auto" | "ink" | "math";
+export type PenTool = "auto" | "ink" | "math" | "eraser";
 export type PenSettings = {
   mode: WritingMode;
   tool: PenTool;
@@ -22,7 +22,10 @@ export function loadPen(): PenSettings {
     if (!value) return defaultPen;
     return {
       mode: value.mode === "pen" ? "pen" : "keyboard",
-      tool: value.tool === "ink" || value.tool === "math" ? value.tool : "auto",
+      tool:
+        value.tool === "ink" || value.tool === "math" || value.tool === "eraser"
+          ? value.tool
+          : "auto",
       color:
         typeof value.color === "string" && /^#[a-f0-9]{6}$/i.test(value.color)
           ? value.color
@@ -81,11 +84,16 @@ export function appendSample(points: Point[], point: Point) {
 export function projectInk(stroke: Ink, width: number, height: number): Ink {
   if (!stroke.sheetRatio || !height) return stroke;
   const factor = (width * stroke.sheetRatio) / height;
+  const offset = ((stroke.offsetY ?? 0) * width * 1000) / height;
   return {
     ...stroke,
+    offsetY: 0,
+    sheetRatio: height / width,
     points: stroke.points.map(
       ([x, y, p]): Point =>
-        p === undefined ? [x, y * factor] : [x, y * factor, p],
+        p === undefined
+          ? [x, y * factor + offset]
+          : [x, y * factor + offset, p],
     ),
   };
 }
@@ -97,7 +105,10 @@ export function inkPageExtent(marks: Mark[]) {
       mark.type === "label"
         ? mark.y
         : mark.points.reduce((max, point) => Math.max(max, point[1]), 0);
-    units = Math.max(units, (bottom * mark.sheetRatio) / 1000);
+    units = Math.max(
+      units,
+      (mark.offsetY ?? 0) + (bottom * mark.sheetRatio) / 1000,
+    );
   }
   return units;
 }
@@ -110,7 +121,7 @@ export function strokeOutline(stroke: Ink, w: number, h: number) {
   const drawnHeight = stroke.sheetRatio ? w * stroke.sheetRatio : h;
   const centers: Pixel[] = points.map(([x, y]) => [
     (x * w) / 1000,
-    (y * drawnHeight) / 1000,
+    (y * drawnHeight) / 1000 + (stroke.offsetY ?? 0) * w,
   ]);
   const radii = points.map(
     (p) => penWidth(p, stroke.width, stroke.sensitivity) / 2,

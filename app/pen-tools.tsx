@@ -2,6 +2,7 @@
 import { useState } from "react";
 import {
   Check,
+  Eraser,
   Keyboard,
   PenTool as PenIcon,
   SlidersHorizontal,
@@ -23,6 +24,7 @@ export default function PenTools({
   kind,
   prefs,
   change,
+  toggleEraser,
   undo,
   redo,
   canUndo,
@@ -31,6 +33,7 @@ export default function PenTools({
 }: {
   kind: NoteKind;
   prefs: PenSettings;
+  toggleEraser: () => void;
   change: (p: Partial<PenSettings>) => void;
   undo: () => void;
   redo: () => void;
@@ -106,7 +109,8 @@ export default function PenTools({
             type="button"
             className="tool-btn"
             aria-label={t("Hoàn tác", "Undo")}
-            title={t("Hoàn tác", "Undo")}
+            aria-keyshortcuts="Control+Z Meta+Z"
+            title={t("Hoàn tác", "Undo") + " (Ctrl+Z)"}
             disabled={!canUndo}
             onClick={undo}
           >
@@ -116,7 +120,7 @@ export default function PenTools({
             type="button"
             className="tool-btn"
             aria-label={t("Làm lại", "Redo")}
-            title={t("Làm lại", "Redo")}
+            title={t("Làm lại", "Redo") + " (Ctrl+Shift+Z)"}
             disabled={!canRedo}
             onClick={redo}
           >
@@ -142,6 +146,20 @@ export default function PenTools({
                   {label}
                 </button>
               ))}
+              <button
+                type="button"
+                className="eraser-tool"
+                aria-pressed={tool === "eraser"}
+                aria-keyshortcuts="E"
+                title={t(
+                  "Tẩy nét (E hoặc chuột phải)",
+                  "Stroke eraser (E or right-click)",
+                )}
+                onClick={toggleEraser}
+              >
+                <Eraser aria-hidden="true" />
+                {t("Tẩy", "Eraser")}
+              </button>
             </div>
           )}
           <button

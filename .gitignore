@@ -66,3 +66,6 @@ yarn-error.log*
 /uploads/
 /backups/
 /exports/
+
+# Python model training caches
+__pycache__/

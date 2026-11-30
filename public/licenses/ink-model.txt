@@ -1,0 +1,21 @@
+Notlib handwritten glyph classifier
+
+The weights and metadata in public/vendor/ink are derived from Martin Thoma's
+HWRT database of handwritten symbols (2015), including Detexify contributions
+collected by Daniel Kirsch. The source dataset and the adapted model are
+available under the Open Database License (ODbL) v1.0.
+
+HWRT source and original train/test partitions
+https://doi.org/10.5281/zenodo.50022
+
+Detexify source
+https://github.com/kirel/detexify-data
+
+Open Database License 1.0
+https://opendatacommons.org/licenses/odbl/1-0/
+
+To rebuild the classifier, extract symbols.csv, train-data.csv and test-data.csv
+from the HWRT archive and run scripts/train-ink.py with their directory.
+The model uses normalized strokes and raster features. The distributed files
+contain learned weights and class labels. The training script omits sample
+identifiers, writer IDs and device information.
